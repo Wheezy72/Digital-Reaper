@@ -2,6 +2,7 @@
     "audioFormat": "mp3",
     "autoUpdate": true,
     "botCooldownSeconds": 60,
+    "codec": "auto",
     "concurrentFragments": 1,
     "cookieFile": "",
     "cookieSource": "none",

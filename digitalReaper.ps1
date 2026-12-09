@@ -187,7 +187,7 @@ $script:FriendlyHints = @{
     Unavailable       = "Video unavailable. It may have been removed, made private, or blocked."
     UnsupportedClient = "This yt-dlp build does not support that player client - moving to the next one."
     Forbidden         = "Server refused the request (HTTP 403) - usually a stale token or a client mismatch. Retrying with a different player client."
-    Format            = "That quality is not offered for this video. Lower videoQuality or disable useHEVC."
+    Format            = "That quality is not offered for this video. Lower videoQuality, disable useHEVC, or set codec to auto."
     Transient         = "YouTube asked for the request to be sent again - retrying."
     Network           = "Network issue detected. Check your connection and retry."
     Incomplete        = "The download finished but the file could not be read back (truncated, empty, or missing a stream). The link stays queued, so the next run resumes it."
@@ -789,6 +789,7 @@ function Get-DefaultSettings {
         videoQuality        = "1080p"
         audioFormat         = "mp3"
         useHEVC             = $true
+        codec               = "auto"
         downloadSubtitles   = $false
         subtitleLanguages   = @("en", "en-US")
         outputTemplate      = "%(title)s.%(ext)s"
@@ -885,6 +886,17 @@ function Load-Settings {
             Show-ProgressUpdate "[!] settings.json is not valid JSON - using defaults (copy kept at settings.json.broken)" -Type "Warning"
         }
     }
+
+    # "compatible" is the only codec choice besides the default, so a typo must not
+    # look like it worked while the run still asks for AV1 or VP9.
+    switch (([string]$settings.codec).Trim().ToLowerInvariant()) {
+        "compatible" { $settings.codec = "compatible" }
+        "auto"       { $settings.codec = "auto" }
+        default {
+            Show-ProgressUpdate "[!] Ignoring codec '$($settings.codec)' (use auto or compatible)." -Type "Warning"
+            $settings.codec = "auto"
+        }
+    }
     
     return $settings
 }
@@ -907,6 +919,63 @@ function Save-Settings {
     }
 }
 
+# Typing a name when a menu asks for a number is what most people try first. These
+# helpers turn that text into the option it points at. They return "" when the text
+# means nothing or could mean two options, so the caller keeps the old value.
+function Resolve-MenuChoice {
+    param(
+        [string]$Text,
+        [System.Collections.IDictionary]$Choices   # row number -> words that mean that row
+    )
+
+    $value = ([string]$Text).Trim().ToLowerInvariant()
+    if ([string]::IsNullOrWhiteSpace($value)) { return "" }
+    # A row number always wins, so every old answer still works.
+    if ($Choices.Contains($value)) { return $value }
+
+    $hits = @()
+    foreach ($key in @($Choices.Keys)) {
+        foreach ($word in @($Choices[$key])) {
+            $word = [string]$word
+            if ($word -eq $value) { return [string]$key }
+            if ($value.Length -ge 2 -and $word.StartsWith($value)) { $hits += [string]$key; break }
+        }
+    }
+    $hits = @($hits | Select-Object -Unique)
+    if ($hits.Count -eq 1) { return $hits[0] }
+    return ""
+}
+
+function Resolve-WordMatch {
+    param(
+        [string]$Text,
+        [string[]]$Options
+    )
+
+    $value = ([string]$Text).Trim().ToLowerInvariant()
+    if ([string]::IsNullOrWhiteSpace($value)) { return "" }
+    foreach ($option in @($Options)) {
+        if ($option -eq $value) { return $option }
+    }
+    $hits = @(@($Options) | Where-Object { $_.StartsWith($value) })
+    if ($hits.Count -eq 1) { return $hits[0] }
+    return ""
+}
+
+function Resolve-QualityChoice {
+    param([string]$Text)
+
+    # "1080", "full hd" and "4k" all mean one of the four stored values.
+    $value = (([string]$Text).Trim().ToLowerInvariant()) -replace '[\s_-]', ''
+    switch ($value) {
+        { $_ -in @("720", "720p", "hd") } { return "720p" }
+        { $_ -in @("1080", "1080p", "fhd", "fullhd") } { return "1080p" }
+        { $_ -in @("1440", "1440p", "2k", "qhd") } { return "1440p" }
+        { $_ -in @("4k", "2160", "2160p", "uhd") } { return "4K" }
+    }
+    return ""
+}
+
 function Show-SimpleSettingsPage {
     param([hashtable]$Settings)
     while ($true) {
@@ -917,14 +986,27 @@ function Show-SimpleSettingsPage {
         Write-Host "3) Subtitles            : $($Settings.downloadSubtitles)" -ForegroundColor White
         Write-Host "4) Cookie source        : $($Settings.cookieSource)" -ForegroundColor White
         Write-Host "5) One-click mode       : $($Settings.oneClickMode)" -ForegroundColor White
-        Write-Host "6) Save and continue" -ForegroundColor Green
+        Write-Host "6) Codec                : $(if ($Settings.codec -eq 'compatible') { 'compatible (H.264/AAC)' } else { 'auto (best)' })" -ForegroundColor White
+        Write-Host "7) Save and continue" -ForegroundColor Green
         Write-Host "===============================================" -ForegroundColor Cyan
-        $choice = Read-Host "Choose (1-6)"
+        # The words also work, so "codec" or "quality" jumps to that row.
+        $rows = [ordered]@{
+            "1" = @("quality", "resolution", "video")
+            "2" = @("folder", "output", "path")
+            "3" = @("subtitles", "subs")
+            "4" = @("cookie", "cookies")
+            "5" = @("oneclick", "one-click", "click")
+            "6" = @("codec", "compatible")
+            "7" = @("save", "done", "exit", "back", "continue")
+        }
+        $typed = Read-Host "Choose (1-7, or type the name)"
+        $choice = Resolve-MenuChoice -Text $typed -Choices $rows
         switch ($choice) {
             "1" {
                 $quality = Read-Host "Set quality (720p/1080p/1440p/4K)"
-                if ($quality -in @("720p", "1080p", "1440p", "4K")) {
-                    $Settings.videoQuality = $quality
+                $resolvedQuality = Resolve-QualityChoice -Text $quality
+                if ($resolvedQuality) {
+                    $Settings.videoQuality = $resolvedQuality
                 }
                 else {
                     Show-ProgressUpdate "[!] Invalid quality. Keeping current value." -Type "Warning"
@@ -940,8 +1022,9 @@ function Show-SimpleSettingsPage {
             }
             "4" {
                 $cookie = Read-Host "Cookie source (none/chrome/edge/firefox)"
-                if ($cookie -in @("none", "chrome", "edge", "firefox")) {
-                    $Settings.cookieSource = $cookie
+                $resolvedCookie = Resolve-WordMatch -Text $cookie -Options @("none", "chrome", "edge", "firefox")
+                if ($resolvedCookie) {
+                    $Settings.cookieSource = $resolvedCookie
                 }
                 else {
                     Show-ProgressUpdate "[!] Invalid cookie source. Keeping current value." -Type "Warning"
@@ -952,6 +1035,19 @@ function Show-SimpleSettingsPage {
                 $Settings.oneClickMode = ($toggle -match "^(y|yes)$")
             }
             "6" {
+                $codec = Read-Host "Codec for old machines that cannot play AV1/VP9? (y/n, or type compatible/auto)"
+                $codecText = ([string]$codec).Trim().ToLowerInvariant()
+                if ($codecText -match "^(y|yes|compatible)$") {
+                    $Settings.codec = "compatible"
+                }
+                elseif ($codecText -match "^(n|no|auto|best)$") {
+                    $Settings.codec = "auto"
+                }
+                else {
+                    Show-ProgressUpdate "[!] Invalid codec. Keeping current value." -Type "Warning"
+                }
+            }
+            "7" {
                 Save-Settings -Settings $Settings
                 return
             }
@@ -1917,7 +2013,11 @@ function Get-YtDlpArgs {
         $ytDlpArgs.Add("0")
     }
     else {
-        $codecPreference = if ($Settings.useHEVC) { "[vcodec^=hevc]/[vcodec^=h265]/" } else { "" }
+        # "compatible" is for an old machine with no AV1 or VP9 decoder: it asks for
+        # H.264 video and AAC (m4a) sound, the two streams every Windows player
+        # knows. It wins over useHEVC, because HEVC is the least portable of all.
+        $compatibleCodec = ([string]$Settings.codec -eq "compatible")
+        $codecPreference = if (-not $compatibleCodec -and $Settings.useHEVC) { "[vcodec^=hevc]/[vcodec^=h265]/" } else { "" }
 
         # A height override comes from the quality ladder: a retry asks for a lower
         # resolution than the configured one without editing the settings.
@@ -1941,6 +2041,11 @@ function Get-YtDlpArgs {
 
         $format = if ($UseFallbackFormat) {
             "bestvideo+bestaudio/best"
+        }
+        elseif ($compatibleCodec) {
+            # A site with no H.264 at this height still gets a playable file: the last
+            # option is the plain progressive stream, which is almost always H.264.
+            "bv*[vcodec^=avc1][height<=$height]+ba[acodec^=mp4a]/bv*[vcodec^=avc1][height<=$height]+ba/b[height<=$height]"
         }
         else {
             "($videoSelector)+bestaudio/best[height<=$height]"
@@ -3684,13 +3789,15 @@ function Show-ExitPrompt {
     $leftQueued = if ($LinksFile -or $ConfigFile) { $true } else { Should-RunBatchMode }
     $offerRetry = ($FailureCount -gt 0) -and $leftQueued
 
+    # Words are for the typed answer: a link pasted by mistake should not need a
+    # number, and "close" is what people type anyway.
     $options = @(
-        @{ Key = "close"; Label = "Close terminal" }
+        @{ Key = "close"; Label = "Close terminal"; Words = @("close", "exit", "quit") }
     )
     if ($offerRetry) {
-        $options += @{ Key = "retry"; Label = "Run again (retry the queued links)" }
+        $options += @{ Key = "retry"; Label = "Run again (retry the queued links)"; Words = @("retry", "again", "run") }
     }
-    $options += @{ Key = "quick"; Label = "Download another item" }
+    $options += @{ Key = "quick"; Label = "Download another item"; Words = @("another", "item", "download", "quick") }
 
     # A clean run has nothing to retry, so an untouched window should close itself
     # instead of waiting forever; a run with work left should pick the useful option.
@@ -3735,11 +3842,16 @@ function Show-ExitPrompt {
 
         if ($TimeoutSeconds -le 0) { return $autoKey }
 
-        $choice = Read-Host ("Choose (1-{0})" -f $options.Count)
+        $choice = Read-Host ("Choose (1-{0}, or type the name)" -f $options.Count)
+        $choiceText = ([string]$choice).Trim().ToLowerInvariant()
         $index = 0
-        if ([int]::TryParse(([string]$choice).Trim(), [ref]$index) -and $index -ge 1 -and $index -le $options.Count) {
+        if ([int]::TryParse($choiceText, [ref]$index) -and $index -ge 1 -and $index -le $options.Count) {
             return $options[$index - 1].Key
         }
+        $nameMap = [ordered]@{}
+        for ($i = 0; $i -lt $options.Count; $i++) { $nameMap[[string]($i + 1)] = @($options[$i].Words) }
+        $guessed = Resolve-MenuChoice -Text $choiceText -Choices $nameMap
+        if ($guessed) { return $options[[int]$guessed - 1].Key }
         Show-ProgressUpdate ("[!] Invalid choice. Enter 1-{0}." -f $options.Count) -Type "Warning"
     }
 }

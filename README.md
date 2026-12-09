@@ -66,12 +66,14 @@ Overrides never rewrite `settings.json`.
 A fresh clone has no `settings.json`; copy `settings.example.json` to `settings.json`. The script has defaults either way. Common keys:
 
 - `oneClickMode`, `defaultDownloadType`
-- `videoQuality`, `audioFormat`, `useHEVC`
+- `videoQuality`, `audioFormat`, `useHEVC`, `codec`
 - `outputFolder`, `outputTemplate`
 - `cookieSource`, `cookieFile`
 - `maxRate`, `concurrentFragments`
 - `retryCount`, `outerRetryCount`
 - `autoUpdate`, `diagnosticsLog`
+
+`codec` set to `compatible` asks for H.264 video and AAC sound, so an old machine with no AV1 or VP9 decoder can play the file. The default, `auto`, takes the best stream the site offers. `compatible` wins over `useHEVC`.
 
 ## Playlists
 
